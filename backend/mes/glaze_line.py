@@ -1,6 +1,7 @@
 """淋釉线批次 · MES 主表数据源。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
@@ -66,10 +67,28 @@ def get_run_detail(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
     align = conn.execute(
         "SELECT * FROM align_pairs WHERE run_id=? ORDER BY id DESC LIMIT 5", (run_id,)
     ).fetchall()
+    formal_stamp = conn.execute(
+        "SELECT * FROM stamp_rows WHERE run_id=? AND stamped=1 ORDER BY id DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    shadow_rows = conn.execute(
+        "SELECT * FROM shadow_bins WHERE kind='delta_pending' AND payload LIKE ? ORDER BY id DESC",
+        (f'%"run_id": {run_id}%',),
+    ).fetchall()
+    shadow_pending = []
+    for row in shadow_rows:
+        item = dict(row)
+        try:
+            item["payload_obj"] = json.loads(row["payload"] or "{}")
+        except json.JSONDecodeError:
+            item["payload_obj"] = {}
+        shadow_pending.append(item)
     checks = mes_validators.assemble_panel_checks(conn, run)
     return {
         "run": run,
         "stamps": [dict(r) for r in stamps],
+        "formal_stamp": dict(formal_stamp) if formal_stamp else None,
+        "shadow_pending": shadow_pending,
         "events": [dict(r) for r in events],
         "delta_samples": [dict(r) for r in samples],
         "align_pairs": [dict(r) for r in align],

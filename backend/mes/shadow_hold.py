@@ -55,3 +55,66 @@ def seed_demo_bin(conn: sqlite3.Connection, run_no: str) -> dict[str, Any]:
     )
     conn.commit()
     return list_bins(conn, "mis_glaze")[0]
+
+
+def hold_delta_pending(
+    conn: sqlite3.Connection,
+    run_id: int,
+    car_no: str,
+    glaze_code: str,
+    operator: str,
+    sample_no: str | None = None,
+) -> dict[str, Any]:
+    """乙写法：未回色差样的盖章请求只进影子扣留匣，正式合格栏保持空白。
+
+    同车同批已有未升正扣留时复用一条，避免重复按章刷影子行。
+    """
+    run = conn.execute(
+        "SELECT run_no FROM glaze_runs WHERE id=?", (run_id,)
+    ).fetchone()
+    run_no = run["run_no"] if run else None
+    existing = conn.execute(
+        """SELECT id FROM shadow_bins
+        WHERE kind='delta_pending' AND promoted=0 AND payload LIKE ?
+        ORDER BY id DESC LIMIT 1""",
+        (f'%"run_id": {run_id}%',),
+    ).fetchone()
+    if existing:
+        return next(b for b in list_bins(conn, "delta_pending") if b["id"] == existing["id"])
+
+    payload = json.dumps(
+        {
+            "reason": "delta_sample_not_returned",
+            "run_id": run_id,
+            "run_no": run_no,
+            "car_no": car_no,
+            "glaze_code": glaze_code,
+            "sample_no": sample_no,
+            "operator": operator,
+            "at": _now(),
+        },
+        ensure_ascii=False,
+    )
+    cur = conn.execute(
+        "INSERT INTO shadow_bins(kind, payload, promoted) VALUES (?,?,0)",
+        ("delta_pending", payload),
+    )
+    conn.commit()
+    return next(b for b in list_bins(conn, "delta_pending") if b["id"] == cur.lastrowid)
+
+
+def mark_promoted(conn: sqlite3.Connection, bin_id: int) -> None:
+    """原子升正的影子侧半步：与正式章同事务调用，不得自行 commit。"""
+    conn.execute("UPDATE shadow_bins SET promoted=1 WHERE id=?", (bin_id,))
+
+
+def get_bin(conn: sqlite3.Connection, bin_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM shadow_bins WHERE id=?", (bin_id,)).fetchone()
+    if not row:
+        raise KeyError(f"影子扣留匣#{bin_id}不存在")
+    item = dict(row)
+    try:
+        item["payload_obj"] = json.loads(row["payload"] or "{}")
+    except json.JSONDecodeError:
+        item["payload_obj"] = {}
+    return item

@@ -112,6 +112,21 @@ const MesRunsView = {
                   <pre style="font-size:0.8rem;max-height:8rem;overflow:auto">{{ JSON.stringify(detail.events, null, 2) }}</pre>
                   <h3>色差样</h3>
                   <pre style="font-size:0.8rem">{{ JSON.stringify(detail.delta_samples, null, 2) }}</pre>
+                  <h3>窑后合格章 · 影子扣留</h3>
+                  <div v-if="detail.shadow_pending && detail.shadow_pending.length" style="margin-bottom:0.5rem">
+                    <span class="shadow-tag" v-for="b in detail.shadow_pending" :key="b.id">
+                      影子扣留 #{{ b.id }} · 未升正 · {{ b.payload_obj && b.payload_obj.sample_no }}
+                    </span>
+                    <p style="font-size:0.78rem;color:var(--warn);margin:0.25rem 0 0">
+                      色差样未回，章台抽屉锁上；本批次不被假绿连坐，回样齐套后由色差质检服务原子升正。
+                    </p>
+                  </div>
+                  <p v-if="detail.formal_stamp" class="formal-tag">
+                    正式合格章已盖 · 车 {{ detail.formal_stamp.car_no }} · 釉号 {{ detail.formal_stamp.glaze_code }} · 持章 {{ detail.formal_stamp.lane_winner }}
+                  </p>
+                  <p v-else-if="!(detail.shadow_pending && detail.shadow_pending.length)"
+                     style="font-size:0.8rem;color:var(--fg-dim)">合格章栏空白：印泥盒盖着，未盖任何章。</p>
+                  <pre style="font-size:0.75rem">{{ JSON.stringify(detail.stamps, null, 2) }}</pre>
                   <h3>联检闸（只读）</h3>
                   <ul style="font-size:0.85rem;padding-left:1.2rem">
                     <li v-for="c in (detail.panel_checks || [])" :key="c.code" :style="{color: c.ok ? 'var(--accent)' : 'var(--danger)'}">

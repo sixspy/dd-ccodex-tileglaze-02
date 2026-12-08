@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from backend.bootstrap.db import bootstrap, table_counts
 from backend.bootstrap import operators
@@ -55,6 +55,8 @@ def conn() -> sqlite3.Connection:
     global _conn
     if _conn is None:
         _conn = bootstrap()
+    # 长连接可能停在旧读事务（快照），每请求先释放，确保读到其它连接已提交的数据
+    _conn.commit()
     return _conn
 
 
@@ -81,6 +83,35 @@ def _user(authorization: str | None = None, x_token: str | None = None, write: b
 @app.exception_handler(RuleError)
 async def _rule(_: Request, exc: RuleError):
     return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.exception_handler(qc_delta.DeltaRuleError)
+async def _delta_rule(_: Request, exc: qc_delta.DeltaRuleError):
+    # 领域规则拒绝（样未回/骑缝不符/重复升正）= 400；鉴权失败的裸 PermissionError 才是 401
+    return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.exception_handler(mutex_lane.CarStampLocked)
+async def _car_locked(_: Request, exc: mutex_lane.CarStampLocked):
+    return JSONResponse({"ok": False, "error": str(exc), "locked": True}, status_code=409)
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def _sqlite_busy(_: Request, exc: sqlite3.OperationalError):
+    # 并发写抢库锁：按车道占用口径回 409，而不是裸 500
+    msg = str(exc)
+    if "locked" in msg or "busy" in msg:
+        return JSONResponse(
+            {"ok": False, "error": f"车道正被另一路占用：{msg}", "locked": True},
+            status_code=409,
+        )
+    return JSONResponse({"ok": False, "error": msg}, status_code=500)
+
+
+@app.exception_handler(sqlite3.IntegrityError)
+async def _sqlite_integrity(_: Request, exc: sqlite3.IntegrityError):
+    # 唯一约束冲突（如同号批次/样号）：409 资源冲突，而非裸 500
+    return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
 
 
 class LoginBody(BaseModel):
@@ -150,7 +181,10 @@ def api_mes_cars(
     x_token: str | None = Header(default=None),
 ):
     _user(authorization, x_token)
-    return {"items": formatters.format_car_list(kiln_cars.list_cars(conn()))}
+    items = formatters.format_car_list(kiln_cars.list_cars(conn()))
+    for item in items:
+        item["stamp_lamp"] = kiln_cars.stamp_lamp(conn(), item["car_no"])
+    return {"items": items}
 
 
 @app.get("/api/mes/reclaim")
@@ -226,6 +260,154 @@ def api_mes_shadow(
 ):
     _user(authorization, x_token)
     return {"items": shadow_hold.list_bins(conn())}
+
+
+class RunBody(BaseModel):
+    run_no: str
+    car_no: str
+    glaze_code: str = "GZ-Amber-12"
+    viscosity_cp: float = 42.5
+    wet_g: float = 1280.0
+    spray_booth: str | None = "SP-02"
+
+
+@app.post("/api/mes/runs")
+def api_create_run(
+    body: RunBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """造批（写席位）：供联调/并发脚本在不直连库文件的前提下备料。"""
+    _user(authorization, x_token, write=True)
+    run = glaze_line.create_run(
+        conn(),
+        run_no=body.run_no,
+        car_no=body.car_no,
+        glaze_code=body.glaze_code,
+        viscosity_cp=body.viscosity_cp,
+        wet_g=body.wet_g,
+        status="kiln_out",
+        spray_booth=body.spray_booth,
+    )
+    return {"ok": True, "run": run}
+
+
+class SampleBody(BaseModel):
+    sample_no: str
+    de: float = 0.8
+    returned: bool = False
+
+
+@app.post("/api/mes/runs/{run_id}/delta-samples")
+def api_register_delta_sample(
+    run_id: int,
+    body: SampleBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """登记色差样；returned=true 时一并回传（化验室送回色板）。"""
+    _user(authorization, x_token, write=True)
+    sample = qc_delta.register_sample(conn(), body.sample_no, run_id, body.de)
+    if body.returned:
+        sample = qc_delta.mark_returned(conn(), body.sample_no)
+    return {"ok": True, "sample": sample}
+
+
+@app.post("/api/mes/test-reset/race-stamp")
+def api_test_reset_race_stamp(
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """仅测试态：清掉 K-08 盖章演练痕迹，供并发脚本重复演练。生产模式不存在此路。"""
+    import os as _os
+
+    if _os.environ.get("TILEGLAZE_TEST") != "1":
+        raise HTTPException(404, "Not Found")
+    _user(authorization, x_token, write=True)
+    db = conn()
+    db.execute("DELETE FROM mutex_marks WHERE lock_name=?", (mutex_lane.stamp_lock_name("K-08"),))
+    db.execute("DELETE FROM shadow_bins WHERE payload LIKE ?", ('%"car_no": "K-08"%',))
+    db.execute("DELETE FROM stamp_rows WHERE car_no='K-08'")
+    db.execute("DELETE FROM run_events WHERE run_id IN (SELECT id FROM glaze_runs WHERE car_no='K-08')")
+    db.commit()
+    return {"ok": True, "reset": "race-stamp-K-08"}
+
+
+class StampBody(BaseModel):
+    car_no: str
+    glaze_code: str
+
+
+@app.post("/api/mes/runs/{run_id}/stamp")
+def api_stamp_kiln_pass(
+    run_id: int,
+    body: StampBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """窑后合格章：仅窑操班长（lead）可按；只读席 401。
+
+    色差样未回 -> 423 抽屉锁上，请求进影子扣留匣（乙写法），正式章不增；
+    样齐套 -> 同事务落正式合格章（甲写法核验）。
+    """
+    _user(authorization, x_token, write=True)
+    db = conn()
+    try:
+        run = glaze_line.get_run(db, run_id)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+
+    pending = qc_delta._pending_samples(db, run_id)
+    if pending:
+        sample_no = pending[0]["sample_no"]
+        hold = shadow_hold.hold_delta_pending(
+            db,
+            run_id=run_id,
+            car_no=body.car_no,
+            glaze_code=body.glaze_code,
+            operator=_user(authorization, x_token)["username"],
+            sample_no=sample_no,
+        )
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"色差样未回（{sample_no}），窑尾章台抽屉锁上",
+                "shadow_hold": True,
+                "shadow_bin_id": hold["id"],
+            },
+            status_code=423,
+        )
+
+    try:
+        stamp = qc_delta.stamp_kiln_pass(
+            db,
+            run_id=run_id,
+            car_no=body.car_no,
+            glaze_code=body.glaze_code,
+            operator=_user(authorization, x_token)["username"],
+        )
+    except ValueError as e:  # 釉号/骑缝口径不符
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "stamp": stamp}
+
+
+@app.post("/api/mes/shadow/{bin_id}/promote")
+def api_promote_shadow(
+    bin_id: int,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """影子扣留原子升正：仅班长；样仍未回则 400，影子行保持未升正。"""
+    _user(authorization, x_token, write=True)
+    try:
+        stamp = qc_delta.promote_shadow_stamp(
+            conn(), bin_id, operator=_user(authorization, x_token)["username"]
+        )
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "stamp": stamp}
 
 
 @app.get("/api/mes/stubs")

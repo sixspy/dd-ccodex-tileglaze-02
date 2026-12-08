@@ -49,6 +49,60 @@ def pressure_flag(conn: sqlite3.Connection, car_no: str, ok: bool) -> dict[str, 
     conn.commit()
     return get_car(conn, car_no)
 
+
+def stamp_lamp(conn: sqlite3.Connection, car_no: str) -> dict[str, Any]:
+    """窑尾章台灯：只认 stamp_rows 里的正式合格章（stamped=1）。
+
+    - green：正式合格章已盖；
+    - amber：有色差待回扣留（影子匣），抽屉锁上，不许假绿；
+    - locked：无章无扣留，印泥盒盖着。
+    邻车的章/样不计入本车。
+    """
+    get_car(conn, car_no)  # 未登记直接 KeyError
+    formal = conn.execute(
+        """SELECT s.*, r.run_no FROM stamp_rows s
+        JOIN glaze_runs r ON r.id = s.run_id
+        WHERE s.car_no=? AND s.stamped=1
+        ORDER BY s.id DESC LIMIT 1""",
+        (car_no,),
+    ).fetchone()
+    if formal:
+        return {
+            "car_no": car_no,
+            "lamp": "green",
+            "stamped": True,
+            "run_id": formal["run_id"],
+            "run_no": formal["run_no"],
+            "glaze_code": formal["glaze_code"],
+            "lane_winner": formal["lane_winner"],
+            "shadow_pending": False,
+        }
+    pending = conn.execute(
+        "SELECT COUNT(*) AS n FROM shadow_bins WHERE kind='delta_pending' AND promoted=0 AND payload LIKE ?",
+        (f'%"car_no": "{car_no}"%',),
+    ).fetchone()["n"]
+    if pending:
+        run = conn.execute(
+            "SELECT run_no, glaze_code FROM glaze_runs WHERE car_no=? ORDER BY id DESC LIMIT 1",
+            (car_no,),
+        ).fetchone()
+        return {
+            "car_no": car_no,
+            "lamp": "amber",
+            "stamped": False,
+            "run_no": run["run_no"] if run else None,
+            "glaze_code": run["glaze_code"] if run else None,
+            "shadow_pending": True,
+        }
+    return {
+        "car_no": car_no,
+        "lamp": "locked",
+        "stamped": False,
+        "run_no": None,
+        "glaze_code": None,
+        "shadow_pending": False,
+    }
+
 def car_hint_0(ctx: dict[str, object] | None = None) -> dict[str, object]:
     """kiln_cars 领域提示 #0，供 policy/总览引用。"""
     base = ctx or {}

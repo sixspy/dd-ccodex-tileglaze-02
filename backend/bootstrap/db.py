@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
 DB_PATH = DATA / "tileglaze.db"
+TEST_DB_PATH = DATA / "test_tileglaze.db"
 FIXTURES = ROOT / "fixtures" / "seed.json"
+
+
+def active_db_path() -> Path:
+    """测试态（TILEGLAZE_TEST=1）走独立测试库，不碰正式库。"""
+    return TEST_DB_PATH if os.environ.get("TILEGLAZE_TEST") == "1" else DB_PATH
 
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS users (
@@ -103,9 +110,13 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS stamp_rows (
         id INTEGER PRIMARY KEY,
         run_id INTEGER,
+        car_no TEXT,
+        glaze_code TEXT,
         viscosity_ok INTEGER DEFAULT 0,
         delta_ok INTEGER DEFAULT 0,
-        stamped INTEGER DEFAULT 0
+        stamped INTEGER DEFAULT 0,
+        lane_winner TEXT,
+        created_at TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS run_events (
         id INTEGER PRIMARY KEY,
@@ -117,14 +128,34 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_runs_status ON glaze_runs(status)",
     "CREATE INDEX IF NOT EXISTS idx_runs_car ON glaze_runs(car_no)",
     "CREATE INDEX IF NOT EXISTS idx_runs_no ON glaze_runs(run_no)",
+    # 同车正式合格章至多一枚（影子行 stamped=0 不受约束）——互斥车道的数据库兜底
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_stamp_formal_car ON stamp_rows(car_no) WHERE stamped=1",
 ]
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """旧库补列（CREATE TABLE IF NOT EXISTS 不会改既有表）。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(stamp_rows)").fetchall()}
+    for name, ddl in (
+        ("car_no", "ALTER TABLE stamp_rows ADD COLUMN car_no TEXT"),
+        ("glaze_code", "ALTER TABLE stamp_rows ADD COLUMN glaze_code TEXT"),
+        ("lane_winner", "ALTER TABLE stamp_rows ADD COLUMN lane_winner TEXT"),
+        ("created_at", "ALTER TABLE stamp_rows ADD COLUMN created_at TEXT"),
+    ):
+        if name not in cols:
+            conn.execute(ddl)
 
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(active_db_path(), check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    # 测试态用回滚日志：单写者拿写锁即决，避免 WAL 多连接各持读快照造成的
+    # “已提交数据不可见”，也避免测试线程在 WAL 写锁上互相等满 busy_timeout。
+    mode = "DELETE" if os.environ.get("TILEGLAZE_TEST") == "1" else "WAL"
+    conn.execute(f"PRAGMA journal_mode={mode}")
     return conn
 
 
@@ -132,6 +163,7 @@ def bootstrap() -> sqlite3.Connection:
     conn = connect()
     for sql in SCHEMA:
         conn.execute(sql)
+    _migrate(conn)
     conn.commit()
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         seed(conn)
